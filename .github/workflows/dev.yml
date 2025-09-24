@@ -1,0 +1,120 @@
+name: Deploy Application (Dev)
+
+on:
+  push:
+    branches:
+      - dev
+    paths-ignore:
+      - 'deployment/**'
+  pull_request:
+    branches:
+      - dev
+    paths-ignore:
+      - 'deployment/**'
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  PROJECT_NAME: terraform-sample-app
+  ENVIRONMENT: dev
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'npm'
+
+    - name: Install dependencies
+      run: npm ci
+
+    - name: Run linting
+      run: npm run lint
+
+    - name: Run tests
+      run: npm test
+
+  build-and-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/dev'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    - name: Get ECR Repository URL
+      id: get-ecr-url
+      run: |
+        # Use the actual ECR repository name that Terraform creates
+        ECR_REPO="terraform-sample-app-dev"
+        echo "ecr-repo=$ECR_REPO" >> $GITHUB_OUTPUT
+        echo "ecr-registry=${{ steps.login-ecr.outputs.registry }}" >> $GITHUB_OUTPUT
+
+    - name: Build, tag, and push image to Amazon ECR
+      id: build-image
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        ECR_REPOSITORY: ${{ steps.get-ecr-url.outputs.ecr-repo }}
+        IMAGE_TAG: ${{ github.sha }}
+      run: |
+        # Build a docker container and push it to ECR
+        docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+        docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+        echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+    - name: Get ECS Cluster and Service Names
+      id: get-ecs-info
+      run: |
+        # Use the actual ECS cluster and service names that Terraform creates
+        CLUSTER_NAME="terraform-sample-app-dev"
+        SERVICE_NAME="terraform-sample-app-dev"
+        echo "cluster-name=$CLUSTER_NAME" >> $GITHUB_OUTPUT
+        echo "service-name=$SERVICE_NAME" >> $GITHUB_OUTPUT
+
+    - name: Download current task definition
+      run: |
+        aws ecs describe-task-definition --task-definition ${{ steps.get-ecs-info.outputs.cluster-name }} \
+        --query taskDefinition > task-definition.json
+
+    - name: Update task definition with new image
+      run: |
+        # Update the image in the task definition
+        jq '.containerDefinitions[0].image = "${{ steps.build-image.outputs.image }}"' task-definition.json > new-task-definition.json
+        
+        # Remove fields that can't be included in register-task-definition
+        jq 'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .placementConstraints, .compatibilities, .registeredAt, .registeredBy)' new-task-definition.json > final-task-definition.json
+
+    - name: Register new task definition
+      id: register-task-definition
+      run: |
+        TASK_DEF_ARN=$(aws ecs register-task-definition --cli-input-json file://final-task-definition.json --query 'taskDefinition.taskDefinitionArn' --output text)
+        echo "task-definition-arn=$TASK_DEF_ARN" >> $GITHUB_OUTPUT
+
+    - name: Update ECS service
+      run: |
+        aws ecs update-service \
+          --cluster ${{ steps.get-ecs-info.outputs.cluster-name }} \
+          --service ${{ steps.get-ecs-info.outputs.service-name }} \
+          --task-definition ${{ steps.register-task-definition.outputs.task-definition-arn }} \
+          --force-new-deployment
